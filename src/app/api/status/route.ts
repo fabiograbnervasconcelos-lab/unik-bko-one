@@ -2,7 +2,7 @@ import { NextResponse } from "next/server";
 import { loadSettings } from "@/lib/settings";
 import { getSnapshot } from "@/lib/store";
 import { listVendorSessions, vendorSessionCount } from "@/lib/vendor-session";
-import { getWhatsAppAuthMeta } from "@/lib/whatsapp";
+import { getWhatsAppAuthMeta, hasWhatsAppQrReady } from "@/lib/whatsapp";
 
 export const dynamic = "force-dynamic";
 
@@ -16,7 +16,7 @@ function deployMeta() {
     gitSha: sha.slice(0, 12),
     faturaOpcao6: true as const,
     vendaOpcao8: true as const,
-    buildId: "venda8-lancado-fix-20261002" as const,
+    buildId: "wa-version-live-20261201" as const,
     timezone: "America/Sao_Paulo",
   };
 }
@@ -27,7 +27,7 @@ export async function GET() {
   return NextResponse.json({
     ...snapshot,
     qrDataUrl: undefined,
-    hasQr: Boolean(snapshot.qrDataUrl),
+    hasQr: Boolean(snapshot.qrDataUrl) || hasWhatsAppQrReady(),
     settings,
     deploy: deployMeta(),
     whatsappAuth: getWhatsAppAuthMeta(),
