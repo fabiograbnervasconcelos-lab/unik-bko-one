@@ -27,7 +27,7 @@ export async function GET() {
       ok: true,
       ts: Date.now(),
       gitSha: sha.slice(0, 12),
-      buildId: "wa-version-live-20261201",
+      buildId: "venda8-fila-poll-20261202",
       features: {
         vendorBot,
         faturaOpcao6: true,

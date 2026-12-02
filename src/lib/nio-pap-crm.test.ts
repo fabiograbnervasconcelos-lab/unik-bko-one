@@ -3,6 +3,7 @@ import { test } from "node:test";
 import {
   extractPrevendaCodigo,
   formatVendaLancadaMessage,
+  isNioPapSyncReport,
   matchSellerByCrmUser,
   vendaFoiLancada,
 } from "./nio-pap-crm.ts";
@@ -56,6 +57,64 @@ test("extractPrevendaCodigo lê URL e resumo", () => {
     }),
     "16029",
   );
+});
+
+test("isNioPapSyncReport distingue job da fila do relatório final", () => {
+  assert.equal(
+    isNioPapSyncReport({
+      id: "abc",
+      status: "running",
+      documento: "921.130.100-97",
+      queue: [],
+    }),
+    false,
+  );
+  assert.equal(
+    isNioPapSyncReport({
+      documento: "921.130.100-97",
+      dias: 30,
+      encontrados: 1,
+      escolhida: { numeroPedido: "1" },
+      resumoWhatsapp: "Pré-venda: 16100",
+    }),
+    true,
+  );
+});
+
+test("job assíncrono sem report NÃO parece 'nenhuma venda' (precisa esperar a fila)", () => {
+  // Resposta imediata do POST /api/sync — o bug antigo lia isso como relatório final
+  const jobBody = {
+    id: "cb51e5ca-9aeb-422f-b980-ae4e22a5c7fc",
+    documento: "104.218.479-80",
+    status: "running",
+    queue: [],
+  };
+  assert.equal(isNioPapSyncReport(jobBody), false);
+  assert.equal(vendaFoiLancada(jobBody as never), false);
+
+  // Relatório real que a fila devolveu para o mesmo CPF (pré-venda 20645)
+  const report = {
+    documento: "104.218.479-80",
+    dias: 30,
+    encontrados: 1,
+    escolhida: {
+      numeroPedido: "202612028320829977",
+      data: "02/12/2026 - 17:22",
+      nome: "MATEUS DE FARIAS DA CRUZ",
+    },
+    resumoWhatsapp:
+      "NIO Fibra\nCliente: MATEUS DE FARIAS DA CRUZ\nPré-venda: 20645",
+    resultados: [
+      {
+        crmCodigo: "20645",
+        nome: "MATEUS DE FARIAS DA CRUZ",
+        documento: "104.218.479-80",
+      },
+    ],
+  };
+  assert.equal(isNioPapSyncReport(report), true);
+  assert.equal(vendaFoiLancada(report), true);
+  assert.match(formatVendaLancadaMessage(report), /Pré-venda: \*20645\*/);
 });
 
 test("formatVendaLancadaMessage começa com Lançado", () => {

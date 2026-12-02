@@ -1,7 +1,7 @@
 FROM node:20-bookworm
 
 # Rebuild marker: UI WhatsApp CRM vs CRM×GED via APP_MODE.
-ARG BUILD_STAMP=wa-version-live-20261201
+ARG BUILD_STAMP=venda8-fila-poll-20261202
 LABEL unik.bko.build="${BUILD_STAMP}"
 
 WORKDIR /app

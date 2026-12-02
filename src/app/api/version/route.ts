@@ -13,7 +13,7 @@ export async function GET() {
     ok: true,
     gitSha: sha,
     shortSha: sha.slice(0, 12),
-    buildId: "wa-version-live-20261201",
+    buildId: "venda8-fila-poll-20261202",
     robotWhatsapp: "48996450101",
     bkoWhatsapp: "47997860234",
     vendorBotOnlyOnCrm: true,

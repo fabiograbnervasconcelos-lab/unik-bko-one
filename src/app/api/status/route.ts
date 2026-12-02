@@ -16,7 +16,7 @@ function deployMeta() {
     gitSha: sha.slice(0, 12),
     faturaOpcao6: true as const,
     vendaOpcao8: true as const,
-    buildId: "wa-version-live-20261201" as const,
+    buildId: "venda8-fila-poll-20261202" as const,
     timezone: "America/Sao_Paulo",
   };
 }
