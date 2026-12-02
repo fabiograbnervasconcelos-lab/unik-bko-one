@@ -1,8 +1,10 @@
 import fs from "node:fs";
 import path from "node:path";
 import makeWASocket, {
+  Browsers,
   DisconnectReason,
   fetchLatestBaileysVersion,
+  fetchLatestWaWebVersion,
   makeCacheableSignalKeyStore,
   useMultiFileAuthState,
   type WAMessage,
@@ -46,8 +48,11 @@ type WhatsAppRuntime = {
   qrPng: Buffer | null;
   lastCommandAt: number;
   reconnectAttempt: number;
+  /** Contagem de 405 seguidos (client_too_old) — evita loop infinito sem QR. */
+  fail405Count: number;
   keepaliveTimer?: ReturnType<typeof setInterval>;
   lockTimer?: ReturnType<typeof setInterval>;
+  reconnectTimer?: ReturnType<typeof setTimeout>;
   shuttingDown: boolean;
   signalsBound: boolean;
 };
@@ -63,6 +68,7 @@ const runtime: WhatsAppRuntime = globalForWa.unikBkoWhatsApp ?? {
   qrPng: null,
   lastCommandAt: 0,
   reconnectAttempt: 0,
+  fail405Count: 0,
   shuttingDown: false,
   signalsBound: false,
 };
@@ -360,14 +366,43 @@ function reconnectDelayMs(statusCode: number | undefined) {
   return Math.min(30_000, 1_500 * 2 ** attempt);
 }
 
+function clearReconnectTimer() {
+  if (runtime.reconnectTimer) {
+    clearTimeout(runtime.reconnectTimer);
+    runtime.reconnectTimer = undefined;
+  }
+}
+
 function scheduleReconnect(statusCode?: number) {
   if (!runtime.shouldReconnect || runtime.shuttingDown) return;
+  clearReconnectTimer();
   runtime.reconnectAttempt += 1;
   const delay = reconnectDelayMs(statusCode);
   log("info", `WhatsApp reconectando em ${Math.round(delay / 1000)}s (código ${statusCode ?? "?"})…`);
-  setTimeout(() => {
+  runtime.reconnectTimer = setTimeout(() => {
+    runtime.reconnectTimer = undefined;
     connectWhatsApp().catch((error) => log("error", String(error)));
   }, delay);
+}
+
+/** Versão viva do WhatsApp Web — evita 405 client_too_old do Baileys desatualizado. */
+async function resolveWhatsAppWebVersion(): Promise<[number, number, number]> {
+  try {
+    const live = await fetchLatestWaWebVersion();
+    if (live?.version?.length === 3) {
+      log(
+        "info",
+        `Versão WhatsApp Web (sw.js): ${live.version.join(".")}` +
+          (live.isLatest === false ? " _(avisou isLatest=false)_" : ""),
+      );
+      return live.version as [number, number, number];
+    }
+  } catch (error) {
+    log("warn", `fetchLatestWaWebVersion falhou: ${String(error)}`);
+  }
+  const fallback = await fetchLatestBaileysVersion();
+  log("warn", `Usando versão Baileys repo: ${fallback.version.join(".")}`);
+  return fallback.version as [number, number, number];
 }
 
 async function gracefulWhatsAppShutdown(reason: string) {
@@ -423,6 +458,7 @@ export async function connectWhatsApp() {
     });
     return getSnapshot();
   }
+  clearReconnectTimer();
   runtime.connecting = true;
   runtime.shouldReconnect = true;
   runtime.shuttingDown = false;
@@ -452,7 +488,7 @@ export async function connectWhatsApp() {
     // Baileys helper — not a React Hook.
     // eslint-disable-next-line react-hooks/rules-of-hooks
     const { state, saveCreds } = await useMultiFileAuthState(WHATSAPP_AUTH_DIR);
-    const { version } = await fetchLatestBaileysVersion();
+    const version = await resolveWhatsAppWebVersion();
     setWhatsAppState("connecting", { whatsappError: null });
 
     runtime.socket = makeWASocket({
@@ -462,7 +498,7 @@ export async function connectWhatsApp() {
         creds: state.creds,
         keys: makeCacheableSignalKeyStore(state.keys, logger),
       },
-      browser: ["Unik BKO", "Chrome", "124.0.0"],
+      browser: Browsers.macOS("Chrome"),
       markOnlineOnConnect: false,
       syncFullHistory: false,
       connectTimeoutMs: 60_000,
@@ -494,6 +530,7 @@ export async function connectWhatsApp() {
       if (connection === "open") {
         runtime.qrPng = null;
         runtime.reconnectAttempt = 0;
+        runtime.fail405Count = 0;
         setWhatsAppState("connected", { qrDataUrl: null, whatsappError: null });
         startKeepalive();
         touchWhatsAppSessionLock();
@@ -537,12 +574,15 @@ export async function connectWhatsApp() {
           ?.output?.statusCode;
         const loggedOut = statusCode === DisconnectReason.loggedOut;
         const replaced = statusCode === DisconnectReason.connectionReplaced;
+        // 405 = client_too_old (versão WA Web rejeitada pelo servidor)
+        const clientTooOld = statusCode === 405;
         stopKeepalive();
         runtime.socket = null;
         runtime.connecting = false;
 
         if (loggedOut) {
           runtime.qrPng = null;
+          runtime.fail405Count = 0;
           // Só apaga auth em logout real no celular — nunca em queda de rede/deploy.
           fs.rmSync(WHATSAPP_AUTH_DIR, { recursive: true, force: true });
           fs.rmSync(QR_PNG_PATH, { force: true });
@@ -560,6 +600,7 @@ export async function connectWhatsApp() {
         }
 
         if (replaced) {
+          runtime.fail405Count = 0;
           setWhatsAppState("connecting", {
             whatsappError: "Outra conexão assumiu a sessão — aguardando e reconectando…",
           });
@@ -569,10 +610,32 @@ export async function connectWhatsApp() {
           return;
         }
 
+        if (clientTooOld) {
+          runtime.fail405Count += 1;
+          log(
+            "error",
+            `WhatsApp 405 client_too_old (${runtime.fail405Count}x) — versão do cliente rejeitada.`,
+          );
+          if (runtime.fail405Count >= 3) {
+            setWhatsAppState("error", {
+              whatsappError:
+                "WhatsApp rejeitou a conexão (405 — versão antiga). Clique em «Gerar outro QR» ou aguarde o redeploy com versão viva do Web.",
+            });
+            // Ainda tenta de novo, mas com pausa maior e versão resolvida de novo no próximo connect
+            scheduleReconnect(statusCode);
+            return;
+          }
+        } else {
+          runtime.fail405Count = 0;
+        }
+
         // Queda transitória: NÃO mostrar QR se a sessão registrada ainda existe.
         const keepSession = hasRegisteredWhatsAppAuth();
-        setWhatsAppState(keepSession ? "connecting" : getSnapshot().qrDataUrl ? "qr" : "connecting", {
-          whatsappError: null,
+        const showQr = Boolean(runtime.qrPng || getSnapshot().qrDataUrl);
+        setWhatsAppState(keepSession ? "connecting" : showQr ? "qr" : "connecting", {
+          whatsappError: clientTooOld
+            ? "Conexão rejeitada (405). Tentando versão atualizada do WhatsApp Web…"
+            : null,
         });
         log(
           "warn",
@@ -624,6 +687,7 @@ export async function getQrPng(): Promise<Buffer | null> {
 
 export async function disconnectWhatsApp() {
   runtime.shouldReconnect = false;
+  clearReconnectTimer();
   stopKeepalive();
   try {
     await runtime.socket?.end(undefined);
@@ -639,6 +703,7 @@ export async function disconnectWhatsApp() {
 
 /** Apaga a sessão salva e abre um QR novo para parear de novo. */
 export async function regenerateWhatsAppQr() {
+  clearReconnectTimer();
   await disconnectWhatsApp();
   ensureDataDirs();
   fs.rmSync(WHATSAPP_AUTH_DIR, { recursive: true, force: true });
@@ -649,7 +714,19 @@ export async function regenerateWhatsAppQr() {
   runtime.shouldReconnect = true;
   runtime.shuttingDown = false;
   runtime.reconnectAttempt = 0;
+  runtime.fail405Count = 0;
   return connectWhatsApp();
+}
+
+/** True se há QR em memória, no disco ou no snapshot (UI usa para hasQr). */
+export function hasWhatsAppQrReady() {
+  if (runtime.qrPng) return true;
+  if (getSnapshot().qrDataUrl) return true;
+  try {
+    return fs.existsSync(QR_PNG_PATH) && fs.statSync(QR_PNG_PATH).size > 100;
+  } catch {
+    return false;
+  }
 }
 
 export function getWhatsAppAuthMeta() {
